@@ -23,6 +23,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
 )
 from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
 from vllm.logger import init_logger
+from vllm.v1 import tenant_trace
 
 logger = init_logger(__name__)
 
@@ -52,6 +53,10 @@ def batch_chat(request: Request) -> OpenAIServingChatBatch | None:
 @with_cancellation
 @load_aware_call
 async def create_chat_completion(request: ChatCompletionRequest, raw_request: Request):
+    if tenant_trace.ENABLED:
+        # A caller's optional salt can further partition its own prefix cache.
+        tenant = raw_request.state.cvmserve_tenant
+        request.cache_salt = f"{tenant}:{request.cache_salt or ''}"
     metrics_header_format = raw_request.headers.get(
         ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, ""
     )

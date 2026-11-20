@@ -43,6 +43,7 @@ class TenantH11Protocol(H11Protocol):
             # Only the service mints the identifier that reaches the engine.
             # The caller's X-Request-Id is retained for HTTP response correlation.
             trace_id = f"cvmserve-{tenant}-{uuid4().hex}"
+            scope["state"]["cvmserve_tenant"] = tenant
             scope["state"]["cvmserve_request_id"] = trace_id
             correlation = dict(scope["headers"]).get(b"x-request-id", b"")
             emit(
