@@ -119,6 +119,10 @@ class BaseServing:
     ) -> str | None:
         """Pulls the request id to use from a header, if provided"""
         if raw_request is not None and (
+            trusted_id := getattr(raw_request.state, "cvmserve_request_id", None)
+        ):
+            return trusted_id
+        if raw_request is not None and (
             (req_id := raw_request.headers.get("X-Request-Id")) is not None
         ):
             return req_id

@@ -135,6 +135,7 @@ from vllm.utils.torch_utils import (
     current_stream,
     kv_cache_dtype_str_to_dtype,
 )
+from vllm.v1 import tenant_trace
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -1992,6 +1993,8 @@ class GPUModelRunner(
 
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
+        if tenant_trace.ENABLED:
+            tenant_trace.batch(self.input_batch, num_reqs)
         self.input_batch.block_table.commit_block_table(num_reqs)
 
         # Get request indices.

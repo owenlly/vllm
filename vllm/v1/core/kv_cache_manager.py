@@ -9,6 +9,7 @@ from typing import Literal, overload
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1 import tenant_trace
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -544,6 +545,12 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
         )
+        if tenant_trace.ENABLED and any(new_blocks):
+            tenant_trace.allocation(
+                "allocate",
+                request.request_id,
+                [[b.block_id for b in group if not b.is_null] for group in new_blocks],
+            )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
@@ -571,6 +578,10 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        if tenant_trace.ENABLED:
+            tenant_trace.allocation(
+                "free", request.request_id, self.get_block_ids(request.request_id)
+            )
         self.coordinator.free(request.request_id)
 
     def remove_skipped_blocks(

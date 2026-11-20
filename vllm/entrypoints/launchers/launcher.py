@@ -92,6 +92,18 @@ async def serve_http(
     if h11_max_header_count is None:
         h11_max_header_count = H11_MAX_HEADER_COUNT_DEFAULT
 
+    from vllm.v1 import tenant_trace
+
+    if tenant_trace.ENABLED:
+        import ssl
+
+        from .tenant_protocol import TenantH11Protocol
+
+        if uvicorn_kwargs.get("ssl_cert_reqs") != ssl.CERT_REQUIRED:
+            raise ValueError(
+                "CVMServe identity tracing requires verified client certificates"
+            )
+        uvicorn_kwargs.update(http=TenantH11Protocol, ws="none")
     config = uvicorn.Config(app, **uvicorn_kwargs)
     # Set header limits
     config.h11_max_incomplete_event_size = h11_max_incomplete_event_size
