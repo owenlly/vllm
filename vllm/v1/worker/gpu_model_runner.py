@@ -135,7 +135,7 @@ from vllm.utils.torch_utils import (
     current_stream,
     kv_cache_dtype_str_to_dtype,
 )
-from vllm.v1 import tenant_trace
+from vllm.v1 import private_kv, tenant_trace
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -1227,6 +1227,11 @@ class GPUModelRunner(
         for req_id in scheduler_output.finished_req_ids:
             self.input_batch.remove_request(req_id)
 
+        if private_kv.ENABLED and (
+            scheduler_output.new_block_ids_to_zero
+            or scheduler_output.kv_cache_block_copies
+        ):
+            raise private_kv.Denied("auxiliary KV operation outside guarded path")
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
@@ -1995,7 +2000,37 @@ class GPUModelRunner(
         # This way, we can overlap the copy with the following CPU operations.
         if tenant_trace.ENABLED:
             tenant_trace.batch(self.input_batch, num_reqs)
-        self.input_batch.block_table.commit_block_table(num_reqs)
+        if private_kv.ENABLED:
+            (table,) = self.input_batch.block_table.block_tables
+            refs = scheduler_output.private_kv_refs
+            owners = scheduler_output.private_kv_owners
+            if (
+                refs is None
+                or owners is None
+                or refs.keys() != scheduler_output.num_scheduled_tokens.keys()
+            ):
+                raise private_kv.Denied("missing private KV grants")
+            rows = [
+                (
+                    req_id,
+                    table.get_numpy_array()[i, : table.num_blocks_per_row[i]],
+                    table.blocks_per_kv_block,
+                    table.block_size,
+                    int(self.input_batch.num_computed_tokens_cpu[i]),
+                    int(num_scheduled_tokens[i]),
+                )
+                for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs])
+            ]
+            private_kv.submit_checked(
+                rows,
+                refs,
+                owners,
+                lambda: self.input_batch.block_table.commit_block_table(num_reqs),
+            )
+            if tenant_trace.ENABLED:
+                tenant_trace.accepted_rows(self.input_batch, rows, refs)
+        else:
+            self.input_batch.block_table.commit_block_table(num_reqs)
 
         # Get request indices.
         # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]

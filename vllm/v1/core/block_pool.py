@@ -11,6 +11,7 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
+from vllm.v1 import private_kv, tenant_trace
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -168,6 +169,7 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
+        self.private_grants = private_kv.Grants() if private_kv.ENABLED else None
         self.num_gpu_blocks = num_gpu_blocks
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
@@ -644,7 +646,9 @@ class BlockPool:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
-    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+    def get_new_blocks(
+        self, num_blocks: int, request_id: str | None = None
+    ) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
 
         Note that we do not check block cache in this function.
@@ -659,6 +663,15 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+
+        if self.private_grants is not None and ret:
+            if request_id is None:
+                raise private_kv.Denied("unattributed private allocation")
+            refs = self.private_grants.allocate(request_id, [b.block_id for b in ret])
+            if tenant_trace.ENABLED:
+                tenant_trace.emit(
+                    "private_allocation", request_id=request_id, refs=refs
+                )
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:

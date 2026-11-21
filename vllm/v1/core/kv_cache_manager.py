@@ -9,7 +9,7 @@ from typing import Literal, overload
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1 import tenant_trace
+from vllm.v1 import private_kv, tenant_trace
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -437,6 +437,10 @@ class KVCacheManager:
         Returns:
             A list of new allocated blocks.
         """
+        if self.block_pool.private_grants is not None:
+            owner = private_kv.tenant_of(request.request_id)
+            if not (request.cache_salt or "").startswith(owner + ":"):
+                raise private_kv.Denied("cache namespace mismatch")
         # When loading KV data asynchronously, we may have zero new tokens to
         # compute while still allocating slots for externally computed tokens.
         if num_new_tokens == 0 and num_external_computed_tokens == 0:
@@ -582,6 +586,8 @@ class KVCacheManager:
             tenant_trace.allocation(
                 "free", request.request_id, self.get_block_ids(request.request_id)
             )
+        if self.block_pool.private_grants is not None:
+            self.block_pool.private_grants.release(request.request_id)
         self.coordinator.free(request.request_id)
 
     def remove_skipped_blocks(
@@ -614,6 +620,8 @@ class KVCacheManager:
         Returns:
             The request's blocks in allocation order.
         """
+        if self.block_pool.private_grants is not None:
+            self.block_pool.private_grants.release(request.request_id)
         return self.coordinator.pop_blocks_for_free(request.request_id)
 
     def evict_blocks(self, block_ids: set[int]) -> None:

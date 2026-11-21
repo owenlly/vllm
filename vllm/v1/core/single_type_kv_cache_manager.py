@@ -270,6 +270,10 @@ class SingleTypeKVCacheManager(ABC):
 
         # Touch the computed blocks to make sure they won't be evicted.
         if self.enable_caching:
+            if self.block_pool.private_grants is not None:
+                self.block_pool.private_grants.reuse_prefix(
+                    request_id, [b.block_id for b in new_computed_blocks]
+                )
             self.block_pool.touch(new_computed_blocks)
         else:
             assert not any(new_computed_blocks), (
@@ -367,7 +371,7 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self.block_pool.get_new_blocks(num_new_blocks, request_id)
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)

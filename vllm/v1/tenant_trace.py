@@ -4,21 +4,14 @@
 
 import json
 import os
-import re
+
+from vllm.v1.private_kv import identity as identity
 
 ENABLED = os.environ.get("CVMSERVE_TRACE_KV") == "1"
-_CHAT = re.compile(r"(chatcmpl-cvmserve-([0-9a-f]{64})-[0-9a-f]{32})(?:$|[-_])")
 
 
 def emit(event, **fields):
     print("CVMSERVE_TRACE " + json.dumps({"event": event, **fields}), flush=True)
-
-
-def identity(engine_id):
-    match = _CHAT.match(engine_id)
-    if match is None:
-        return None
-    return {"engine_id": engine_id, "response_id": match[1], "tenant": match[2]}
 
 
 def allocation(event, request_id, blocks):
@@ -45,3 +38,23 @@ def batch(input_batch, count):
             blocks_per_kv_block=[int(t.blocks_per_kv_block) for t in tables],
         )
     input_batch._cvmserve_previous_rows = rows
+
+
+def accepted_rows(batch, rows, refs):
+    # Only emit changed tables, after successful authorization and upload.
+    previous = getattr(batch, "_private_kv_previous", {})
+    active = {}
+    for req_id, actual, factor, size, start, count in rows:
+        active[req_id] = refs[req_id]
+        if previous.get(req_id) != refs[req_id]:
+            emit(
+                "private_submit",
+                request_id=req_id,
+                refs=refs[req_id],
+                actual=actual.tolist(),
+                factor=factor,
+                size=size,
+                start=start,
+                count=count,
+            )
+    batch._private_kv_previous = active

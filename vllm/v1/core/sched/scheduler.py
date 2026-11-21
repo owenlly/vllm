@@ -92,6 +92,31 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
+        from vllm.v1 import private_kv
+
+        if private_kv.ENABLED:
+            from vllm.v1.kv_cache_interface import FullAttentionSpec, iter_layer_specs
+
+            groups = kv_cache_config.kv_cache_groups
+            if (
+                vllm_config.use_v2_model_runner
+                or vllm_config.max_concurrent_batches != 1
+                or self.parallel_config.world_size != 1
+                or self.parallel_config.data_parallel_size != 1
+                or vllm_config.speculative_config
+                or vllm_config.kv_transfer_config
+                or vllm_config.ec_transfer_config
+                or vllm_config.lora_config
+                or not vllm_config.model_config.enforce_eager
+                or not self.cache_config.enable_prefix_caching
+                or kv_cache_config.needs_kv_cache_zeroing
+                or len(groups) != 1
+                or any(
+                    type(s) is not FullAttentionSpec
+                    for s in iter_layer_specs(groups[0].kv_cache_spec)
+                )
+            ):
+                raise ValueError("Unsupported configuration for private KV submission")
         self.log_stats = log_stats
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
@@ -1355,6 +1380,16 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
         )
+
+        pool = self.kv_cache_manager.block_pool
+        if pool.private_grants is not None:
+            if pending_kv_cache_block_copies or scheduler_output.new_block_ids_to_zero:
+                raise RuntimeError(
+                    "Private KV guard does not support auxiliary KV operations"
+                )
+            (scheduler_output.private_kv_refs, scheduler_output.private_kv_owners) = (
+                pool.private_grants.snapshot(num_scheduled_tokens, pool.blocks)
+            )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store

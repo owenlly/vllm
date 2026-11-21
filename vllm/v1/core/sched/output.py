@@ -291,6 +291,10 @@ class SchedulerOutput:
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
 
+    # Fresh allocator state and separately recorded per-request grants.
+    private_kv_refs: dict[str, list[tuple[int, int]]] | None = None
+    private_kv_owners: dict[int, tuple[str, int]] | None = None
+
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
