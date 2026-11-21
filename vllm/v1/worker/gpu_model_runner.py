@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import os
 import threading
 import time
 from collections import defaultdict
@@ -589,6 +590,15 @@ class GPUModelRunner(
             self.max_encoder_len = 0
 
         # Async scheduling
+        self.private_kv_controls = None
+        if os.environ.get("CVMSERVE_TEST_PRIVATE_KV_GUARD") == "1":
+            from vllm.v1.private_kv_controls import WorkerControls
+
+            if not private_kv.ENABLED:
+                raise ValueError(
+                    "Private KV controls require the live submission guard"
+                )
+            self.private_kv_controls = WorkerControls()
         self.use_async_scheduling = self.scheduler_config.async_scheduling
 
         # Async PP broadcast of sampled token ids, waited on in _prepare_input_ids.
@@ -2021,12 +2031,13 @@ class GPUModelRunner(
                 )
                 for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs])
             ]
-            private_kv.submit_checked(
-                rows,
-                refs,
-                owners,
-                lambda: self.input_batch.block_table.commit_block_table(num_reqs),
-            )
+
+            def upload_checked_table():
+                if self.private_kv_controls is not None:
+                    self.private_kv_controls.check(rows, refs, owners)
+                self.input_batch.block_table.commit_block_table(num_reqs)
+
+            private_kv.submit_checked(rows, refs, owners, upload_checked_table)
             if tenant_trace.ENABLED:
                 tenant_trace.accepted_rows(self.input_batch, rows, refs)
         else:
