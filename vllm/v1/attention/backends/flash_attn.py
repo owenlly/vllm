@@ -17,6 +17,7 @@ from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     is_quantized_kv_cache,
 )
+from vllm.v1 import private_kv
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
@@ -1159,6 +1160,10 @@ class FlashAttentionImpl(AttentionImpl):
                     block_table = block_table[:, :num_pages]
                     num_splits = 1
 
+                if private_kv.CANCEL_REUSE:
+                    from vllm.v1 import kv_cancel_probe
+
+                    pending_attention = kv_cancel_probe.before_attention()
                 flash_attn_varlen_func(
                     q=query[:num_actual_tokens],
                     k=key_cache,
@@ -1185,6 +1190,8 @@ class FlashAttentionImpl(AttentionImpl):
                     mask_mod=rswa_mask_mod_fn or mm_mask_mod,
                     aux_tensors=rswa_aux or mm_aux,
                 )
+                if private_kv.CANCEL_REUSE:
+                    kv_cancel_probe.after_attention(pending_attention)
                 return output
 
         # Cascade attention (rare case).

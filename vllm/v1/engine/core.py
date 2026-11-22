@@ -168,6 +168,27 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
+        from vllm.v1 import private_kv
+
+        if private_kv.CANCEL_REUSE:
+            from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+            if (
+                not private_kv.ENABLED
+                or type(self.model_executor) is not UniProcExecutor
+            ):
+                raise ValueError(
+                    "Cancellation probe requires a guarded single-process GPU executor"
+                )
+
+            def scrub_blocks(ids):
+                return self.model_executor.collective_rpc(
+                    "scrub_private_blocks", args=(ids,)
+                )[0]
+
+            self.scheduler.kv_cache_manager.block_pool.scrub_private_blocks = (
+                scrub_blocks
+            )
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
@@ -1789,6 +1810,12 @@ class EngineCoreProc(EngineCore):
                             # process aborts while also ensuring ordering in the input
                             # queue to avoid leaking requests. This is ok because
                             # aborting in the scheduler is idempotent.
+                            from vllm.v1 import private_kv
+
+                            if private_kv.CANCEL_REUSE:
+                                from vllm.v1 import kv_cancel_probe
+
+                                kv_cancel_probe.received(request)
                             self.aborts_queue.put_nowait(request)
 
                     # Push to input queue for core busy loop.

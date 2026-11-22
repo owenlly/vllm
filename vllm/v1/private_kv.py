@@ -16,6 +16,9 @@ def identity(engine_id):
     return {"engine_id": engine_id, "response_id": match[1], "tenant": match[2]}
 
 
+CANCEL_REUSE = os.environ.get("CVMSERVE_KV_CANCEL_REUSE") == "1"
+
+
 class Denied(RuntimeError):
     pass
 

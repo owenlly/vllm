@@ -746,6 +746,68 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
+    def scrub_private_blocks(self, block_ids: list[int]) -> dict:
+        """Synchronous hand-off of private blocks for the guarded H100 profile."""
+        from vllm.v1 import private_kv
+
+        if not private_kv.CANCEL_REUSE or not block_ids:
+            raise ValueError("Unexpected private KV scrub")
+        runner = self.model_runner
+        config = runner.kv_cache_config
+        (group,) = config.kv_cache_groups
+        (kernel_size,) = runner._kernel_block_sizes
+        ratio, remainder = divmod(group.kv_cache_spec.block_size, kernel_size)
+        if (
+            remainder
+            or not ratio
+            or min(block_ids) <= 0
+            or max(block_ids) >= config.num_blocks
+        ):
+            raise ValueError("Invalid private KV block range")
+        layers = [
+            runner.compilation_config.static_forward_context[name].kv_cache
+            for name in group.layer_names
+        ]
+        if not layers or any(
+            k.ndim != 4
+            or k.shape[0] != config.num_blocks * ratio
+            or k.dtype != torch.bfloat16
+            for k in layers
+        ):
+            raise RuntimeError(
+                "Private KV scrub requires all BF16 full-attention layer views"
+            )
+
+        def nonzero_blocks():
+            # Reduce views directly; never make an unsanitized copy of the KV.
+            flags = []
+            for block in block_ids:
+                counts = [
+                    torch.count_nonzero(
+                        layer.narrow(0, block * ratio, ratio).view(torch.int16)
+                    )
+                    for layer in layers
+                ]
+                flags.append(torch.stack(counts).any())
+            return [
+                b for b, flag in zip(block_ids, torch.stack(flags).tolist()) if flag
+            ]
+
+        torch.cuda.synchronize(self.device)
+        nonzero_before = nonzero_blocks()
+        if not hasattr(runner, "_kv_block_zeroer"):
+            runner._init_kv_zero_meta()
+        runner._zero_block_ids(block_ids)
+        if nonzero_blocks():
+            raise RuntimeError("Private KV scrub verification failed")
+        torch.cuda.synchronize(self.device)
+        return dict(
+            block_ids=block_ids,
+            layers=len(layers),
+            nonzero_before=nonzero_before,
+            all_zero=True,
+        )
+
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         warmup_sizes: list[int] = []

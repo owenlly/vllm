@@ -169,6 +169,7 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
+        self.scrub_private_blocks = None
         self.private_grants = private_kv.Grants() if private_kv.ENABLED else None
         self.num_gpu_blocks = num_gpu_blocks
         self.enable_caching = enable_caching
@@ -667,6 +668,28 @@ class BlockPool:
         if self.private_grants is not None and ret:
             if request_id is None:
                 raise private_kv.Denied("unattributed private allocation")
+            if private_kv.CANCEL_REUSE:
+                owner = private_kv.tenant_of(request_id)
+                previous = self.private_grants.current
+                if any(b.ref_cnt or b.is_null for b in ret):
+                    raise private_kv.Denied(
+                        "Reassignment requires exclusive free blocks"
+                    )
+                changed = [
+                    b.block_id
+                    for b in ret
+                    if b.block_id in previous and previous[b.block_id][0] != owner
+                ]
+                if changed:
+                    if self.scrub_private_blocks is None:
+                        raise private_kv.Denied("No synchronous GPU scrubber")
+                    report = self.scrub_private_blocks(changed)
+                    tenant_trace.emit(
+                        "private_scrub_complete",
+                        request_id=request_id,
+                        previous=[[n, *previous[n]] for n in changed],
+                        **report,
+                    )
             refs = self.private_grants.allocate(request_id, [b.block_id for b in ret])
             if tenant_trace.ENABLED:
                 tenant_trace.emit(

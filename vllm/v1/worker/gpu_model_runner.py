@@ -4571,6 +4571,10 @@ class GPUModelRunner(
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
         ):
+            if scheduler_output.private_cancel_probe is not None:
+                from vllm.v1 import kv_cancel_probe
+
+                kv_cancel_probe.arm(scheduler_output.private_cancel_probe)
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -4578,6 +4582,9 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+
+            if scheduler_output.private_cancel_probe is not None:
+                kv_cancel_probe.finish(scheduler_output.private_cancel_probe)
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:

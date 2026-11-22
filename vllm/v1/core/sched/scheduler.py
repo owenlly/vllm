@@ -1391,6 +1391,28 @@ class Scheduler(SchedulerInterface):
                 pool.private_grants.snapshot(num_scheduled_tokens, pool.blocks)
             )
 
+        from vllm.v1 import private_kv
+
+        if private_kv.CANCEL_REUSE:
+            from vllm.v1 import kv_cancel_probe
+
+            for req_id in num_scheduled_tokens:
+                req = self.requests[req_id]
+                if (
+                    private_kv.tenant_of(req_id) == kv_cancel_probe.PEER
+                    and req.cache_salt
+                    == f"{kv_cancel_probe.PEER}:{kv_cancel_probe.SALT}"
+                ):
+                    from vllm.v1 import tenant_trace
+
+                    tenant_trace.emit(
+                        "cancel_request_scheduled",
+                        request_id=req_id,
+                        output_tokens=req.num_output_tokens,
+                    )
+                    if req.num_output_tokens == 8:
+                        scheduler_output.private_cancel_probe = req_id
+
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
@@ -2507,6 +2529,15 @@ class Scheduler(SchedulerInterface):
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
 
+            from vllm.v1 import private_kv, tenant_trace
+
+            if (
+                private_kv.CANCEL_REUSE
+                and finished_status == RequestStatus.FINISHED_ABORTED
+            ):
+                tenant_trace.emit(
+                    "cancel_scheduler_aborted", request_id=request.request_id
+                )
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)
 
