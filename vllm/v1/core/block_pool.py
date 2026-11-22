@@ -170,6 +170,7 @@ class BlockPool:
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.scrub_private_blocks = None
+        self.shared_prefix = None
         self.private_grants = private_kv.Grants() if private_kv.ENABLED else None
         self.num_gpu_blocks = num_gpu_blocks
         self.enable_caching = enable_caching
@@ -754,7 +755,19 @@ class BlockPool:
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""
-        return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
+        return (
+            not block.is_null
+            and block.ref_cnt == 1
+            and block.block_hash is None
+            and not self._is_shared(block)
+        )
+
+    def _is_shared(self, block):
+        return (
+            self.shared_prefix is not None
+            and self.private_grants.current.get(block.block_id, (None, 0))[0]
+            == private_kv.SHARED_SCOPE
+        )
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         """Free a list of blocks. The blocks should be ordered by their
@@ -770,7 +783,9 @@ class BlockPool:
         for block in ordered_blocks:
             block.ref_cnt -= 1
             if block.ref_cnt == 0 and not block.is_null:
-                if block.block_hash is None or not self.enable_caching:
+                if (
+                    block.block_hash is None and not self._is_shared(block)
+                ) or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
                 else:
@@ -792,6 +807,10 @@ class BlockPool:
         Args:
             block_ids: Set of block IDs to evict from cache.
         """
+        if self.shared_prefix and any(
+            b in block_ids for b, _ in self.shared_prefix.published
+        ):
+            self.shared_prefix.published = []
         for block_id in block_ids:
             assert block_id < len(self.blocks), (
                 f"Invalid block_id {block_id} >= {len(self.blocks)}. "
@@ -819,6 +838,8 @@ class BlockPool:
             )
             return False
 
+        if self.shared_prefix:
+            self.shared_prefix.published = []
         # Remove all hashes so that no new blocks will hit.
         self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block.clear()

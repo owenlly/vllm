@@ -168,6 +168,13 @@ class KVCacheManager:
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         self.kv_cache_config = kv_cache_config
+        if private_kv.SHARED:
+            from vllm.v1.shared_prefix import SharedPrefix
+
+            (group,) = kv_cache_config.kv_cache_groups
+            self.block_pool.shared_prefix = SharedPrefix(
+                self.block_pool, group.kv_cache_spec.block_size
+            )
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -256,6 +263,11 @@ class KVCacheManager:
         # the single last token, because allocate_slots() requires
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
+        if self.block_pool.shared_prefix is not None:
+            shared = self.block_pool.shared_prefix.lookup(request)
+            if shared is not None:
+                length = len(shared) * self.block_pool.shared_prefix.block_size
+                return self.create_kv_cache_blocks((shared,)), length, 0
         max_cache_hit_length = request.num_tokens - 1
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
@@ -586,9 +598,28 @@ class KVCacheManager:
             tenant_trace.allocation(
                 "free", request.request_id, self.get_block_ids(request.request_id)
             )
+        prefix = self.block_pool.shared_prefix
+        if prefix is not None and request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+        ):
+            prefix.publish(request)
+        reads = (
+            self.block_pool.private_grants.reads.get(request.request_id, [])
+            if prefix
+            and self.block_pool.private_grants.requests.get(request.request_id)
+            else []
+        )
         if self.block_pool.private_grants is not None:
             self.block_pool.private_grants.release(request.request_id)
         self.coordinator.free(request.request_id)
+        if reads:
+            tenant_trace.emit(
+                "shared_release",
+                request_id=request.request_id,
+                refs=reads,
+                holders=[self.block_pool.blocks[b].ref_cnt for b, _ in reads],
+            )
 
     def remove_skipped_blocks(
         self,

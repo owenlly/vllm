@@ -292,6 +292,7 @@ class SchedulerOutput:
     kv_connector_block_state: KVConnectorBlockState | None = None
 
     # Fresh allocator state and separately recorded per-request grants.
+    shared_kv_reads: dict[str, list[tuple[int, int]]] | None = None
     private_cancel_probe: str | None = None
     private_kv_refs: dict[str, list[tuple[int, int]]] | None = None
     private_kv_owners: dict[int, tuple[str, int]] | None = None

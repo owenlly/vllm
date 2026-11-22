@@ -2037,7 +2037,13 @@ class GPUModelRunner(
                     self.private_kv_controls.check(rows, refs, owners)
                 self.input_batch.block_table.commit_block_table(num_reqs)
 
-            private_kv.submit_checked(rows, refs, owners, upload_checked_table)
+            private_kv.submit_checked(
+                rows,
+                refs,
+                owners,
+                upload_checked_table,
+                scheduler_output.shared_kv_reads,
+            )
             if tenant_trace.ENABLED:
                 tenant_trace.accepted_rows(self.input_batch, rows, refs)
         else:

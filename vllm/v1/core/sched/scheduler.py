@@ -1390,6 +1390,12 @@ class Scheduler(SchedulerInterface):
             (scheduler_output.private_kv_refs, scheduler_output.private_kv_owners) = (
                 pool.private_grants.snapshot(num_scheduled_tokens, pool.blocks)
             )
+            if pool.shared_prefix is not None:
+                scheduler_output.shared_kv_reads = {
+                    rid: pool.private_grants.reads[rid]
+                    for rid in num_scheduled_tokens
+                    if rid in pool.private_grants.reads
+                }
 
         from vllm.v1 import private_kv
 
