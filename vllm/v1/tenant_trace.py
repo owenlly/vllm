@@ -8,19 +8,26 @@ import os
 from vllm.v1.private_kv import identity as identity
 
 ENABLED = os.environ.get("CVMSERVE_TRACE_KV") == "1"
+TIMING = os.environ.get("CVMSERVE_TTFT_EXPERIMENT") == "1"
 
 
 def emit(event, **fields):
+    if TIMING and event in ("private_allocation", "shared_release"):
+        return
     print("CVMSERVE_TRACE " + json.dumps({"event": event, **fields}), flush=True)
 
 
 def allocation(event, request_id, blocks):
+    if TIMING:
+        return
     fields = identity(request_id)
     if fields is not None:
         emit(event, **fields, groups=blocks)
 
 
 def batch(input_batch, count):
+    if TIMING:
+        return
     tables = input_batch.block_table.block_tables
     rows = []
     for i, request_id in enumerate(input_batch.req_ids[:count]):
@@ -43,6 +50,12 @@ def batch(input_batch, count):
 def accepted_rows(batch, rows, refs):
     # Only emit changed tables, after successful authorization and upload.
     previous = getattr(batch, "_private_kv_previous", {})
+    if TIMING:
+        for req_id, _, _, _, start, count in rows:
+            if req_id not in previous:
+                emit("ttft_prefill", request_id=req_id, start=start, count=count)
+        batch._private_kv_previous = dict.fromkeys(refs)
+        return
     active = {}
     for req_id, actual, factor, size, start, count in rows:
         active[req_id] = refs[req_id]

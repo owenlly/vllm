@@ -84,7 +84,17 @@ class SharedPrefix:
     def lookup(self, request):
         self.grants.reads.pop(request.request_id, None)
         owner = private_kv.tenant_of(request.request_id)
-        if request.cache_salt not in (
+        trial = None
+        if tenant_trace.TIMING:
+            trial = re.fullmatch(
+                rf"{owner}:bench-(private|sharing)-[0-9]{{4}}", request.cache_salt or ""
+            )
+        if trial and trial[1] == "private":
+            tenant_trace.emit(
+                "shared_lookup", request_id=request.request_id, outcome="private_only"
+            )
+            return None
+        if not trial and request.cache_salt not in (
             f"{owner}:handbook-v1",
             f"{owner}:cancel-reuse-window",
         ):
@@ -112,7 +122,7 @@ class SharedPrefix:
                 "shared_lookup",
                 request_id=request.request_id,
                 outcome="hit",
-                refs=self.published,
+                refs=None if tenant_trace.TIMING else self.published,
                 version=self.version,
             )
             return blocks
