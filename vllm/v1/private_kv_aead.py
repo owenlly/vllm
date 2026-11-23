@@ -223,6 +223,12 @@ class IdlePrivateKV:
         scratch = torch.empty(shape, device=self.device, dtype=torch.bfloat16)
         try:
             torch.cuda.synchronize(self.device)
+            if tenant_trace.PRIVATE_OVERLAP and not opening:
+                tenant_trace.emit(
+                    "private_gpu_drained_before_seal",
+                    tenant=owner,
+                    refs=[[b, gen] for b, gen, _ in meta],
+                )
             for view, work in zip(self.layers, scratch):
                 torch.index_select(view, 0, indices, out=work)
             self.gcm.transform(

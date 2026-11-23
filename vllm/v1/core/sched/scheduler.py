@@ -1406,8 +1406,7 @@ class Scheduler(SchedulerInterface):
                 req = self.requests[req_id]
                 if (
                     private_kv.tenant_of(req_id) == kv_cancel_probe.PEER
-                    and req.cache_salt
-                    == f"{kv_cancel_probe.PEER}:{kv_cancel_probe.SALT}"
+                    and kv_cancel_probe.matches_salt(req.cache_salt)
                 ):
                     from vllm.v1 import tenant_trace
 
@@ -1416,7 +1415,11 @@ class Scheduler(SchedulerInterface):
                         request_id=req_id,
                         output_tokens=req.num_output_tokens,
                     )
-                    if req.num_output_tokens == 8:
+                    # The overlapping same-owner requests use the same cache salt.
+                    # Only the longer stream is the cancellation target in that probe.
+                    if req.num_output_tokens == 8 and (
+                        not tenant_trace.PRIVATE_OVERLAP or req.max_tokens == 256
+                    ):
                         scheduler_output.private_cancel_probe = req_id
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

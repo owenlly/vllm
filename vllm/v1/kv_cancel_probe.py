@@ -19,6 +19,13 @@ _pending = None
 _layers = 0
 
 
+def matches_salt(salt):
+    prefix = f"{PEER}:{SALT}"
+    if tenant_trace.PRIVATE_OVERLAP:
+        return bool(salt and salt.startswith(prefix + ":"))
+    return salt == prefix
+
+
 def arm(request_id):
     global _active, _layers
     _active = request_id

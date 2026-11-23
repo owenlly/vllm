@@ -8,6 +8,7 @@ import os
 from vllm.v1.private_kv import identity as identity
 
 ENABLED = os.environ.get("CVMSERVE_TRACE_KV") == "1"
+PRIVATE_OVERLAP = os.environ.get("CVMSERVE_PRIVATE_KV_OVERLAP") == "1"
 TIMING = os.environ.get("CVMSERVE_TTFT_EXPERIMENT") == "1"
 CONCURRENT_TIMING = os.environ.get("CVMSERVE_CONCURRENT_PREFIX_TIMING") == "1"
 

@@ -610,9 +610,26 @@ class KVCacheManager:
             and self.block_pool.private_grants.requests.get(request.request_id)
             else []
         )
+        if tenant_trace.PRIVATE_OVERLAP:
+            (slots,) = self.get_block_ids(request.request_id)
+            before = [
+                (b, self.block_pool.private_grants.current[b][1],
+                 self.block_pool.blocks[b].ref_cnt)
+                for b in slots
+                if not self.block_pool.blocks[b].is_null
+            ]
         if self.block_pool.private_grants is not None:
             self.block_pool.private_grants.release(request.request_id)
         self.coordinator.free(request.request_id)
+        if tenant_trace.PRIVATE_OVERLAP:
+            tenant_trace.emit(
+                "private_release_counts",
+                request_id=request.request_id,
+                refs=[
+                    [b, gen, prev, self.block_pool.blocks[b].ref_cnt]
+                    for b, gen, prev in before
+                ],
+            )
         if reads:
             tenant_trace.emit(
                 "shared_release",
