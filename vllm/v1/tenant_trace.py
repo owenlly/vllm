@@ -10,6 +10,7 @@ from vllm.v1.private_kv import identity as identity
 ENABLED = os.environ.get("CVMSERVE_TRACE_KV") == "1"
 PRIVATE_OVERLAP = os.environ.get("CVMSERVE_PRIVATE_KV_OVERLAP") == "1"
 TIMING = os.environ.get("CVMSERVE_TTFT_EXPERIMENT") == "1"
+CAPACITY_TRACE = os.environ.get("CVMSERVE_KV_CAPACITY_TRACE") == "1"
 CONCURRENT_TIMING = os.environ.get("CVMSERVE_CONCURRENT_PREFIX_TIMING") == "1"
 
 
@@ -63,7 +64,8 @@ def accepted_rows(batch, rows, refs):
                 emit("timing_batch", request_ids=list(refs), prompt_ranges=prompt_ranges)
         for req_id, _, _, _, start, count in rows:
             if req_id not in previous:
-                emit("ttft_prefill", request_id=req_id, start=start, count=count)
+                detail = {"refs": refs[req_id]} if CAPACITY_TRACE else {}
+                emit("ttft_prefill", request_id=req_id, start=start, count=count, **detail)
         batch._private_kv_previous = dict.fromkeys(refs)
         return
     active = {}
