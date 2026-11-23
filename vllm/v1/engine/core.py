@@ -170,7 +170,7 @@ class EngineCore:
         )
         from vllm.v1 import private_kv
 
-        if private_kv.CANCEL_REUSE or private_kv.ENCRYPT_IDLE:
+        if private_kv.CANCEL_REUSE or private_kv.TRACK_IDLE:
             from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
             if (
@@ -189,7 +189,7 @@ class EngineCore:
             self.scheduler.kv_cache_manager.block_pool.scrub_private_blocks = (
                 scrub_blocks
             )
-            if private_kv.ENCRYPT_IDLE:
+            if private_kv.TRACK_IDLE:
                 if (
                     private_kv.SHARED
                     or not vllm_config.cache_config.enable_prefix_caching
@@ -204,9 +204,24 @@ class EngineCore:
                     )
 
                 def crypt_blocks(opening, refs):
-                    self.model_executor.collective_rpc(
-                        "crypt_idle_blocks", args=(opening, refs)
-                    )
+                    if private_kv.MEASURE_IDLE:
+                        start = time.perf_counter_ns()
+                    if private_kv.ENCRYPT_IDLE:
+                        self.model_executor.collective_rpc(
+                            "crypt_idle_blocks", args=(opening, refs)
+                        )
+                    if private_kv.MEASURE_IDLE:
+                        elapsed = time.perf_counter_ns() - start
+                        from vllm.v1 import tenant_trace
+
+                        tenant_trace.emit(
+                            "private_kv_timing",
+                            opening=opening,
+                            encrypted=private_kv.ENCRYPT_IDLE,
+                            tenant=refs[0][1],
+                            pages=len(refs),
+                            elapsed_ns=elapsed,
+                        )
 
                 self.scheduler.kv_cache_manager.block_pool.crypt_idle_blocks = (
                     crypt_blocks

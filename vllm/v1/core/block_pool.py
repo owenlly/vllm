@@ -670,7 +670,7 @@ class BlockPool:
         if self.private_grants is not None and ret:
             if request_id is None:
                 raise private_kv.Denied("unattributed private allocation")
-            if private_kv.CANCEL_REUSE or private_kv.ENCRYPT_IDLE:
+            if private_kv.CANCEL_REUSE or private_kv.TRACK_IDLE:
                 owner = private_kv.tenant_of(request_id)
                 previous = self.private_grants.current
                 if any(b.ref_cnt or b.is_null for b in ret):
@@ -681,7 +681,7 @@ class BlockPool:
                     b.block_id
                     for b in ret
                     if b.block_id in previous
-                    and (private_kv.ENCRYPT_IDLE or previous[b.block_id][0] != owner)
+                    and (private_kv.TRACK_IDLE or previous[b.block_id][0] != owner)
                 ]
                 if changed:
                     if self.scrub_private_blocks is None:
@@ -794,7 +794,7 @@ class BlockPool:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
-        if private_kv.ENCRYPT_IDLE:
+        if private_kv.TRACK_IDLE:
             self.transition_idle(False, blocks_to_evict_first + blocks_to_evict_last)
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)

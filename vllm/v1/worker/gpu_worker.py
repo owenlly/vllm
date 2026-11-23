@@ -761,7 +761,7 @@ class Worker(WorkerBase):
         """Synchronous hand-off of private blocks for the guarded H100 profile."""
         from vllm.v1 import private_kv
 
-        if not (private_kv.CANCEL_REUSE or private_kv.ENCRYPT_IDLE) or not block_ids:
+        if not (private_kv.CANCEL_REUSE or private_kv.TRACK_IDLE) or not block_ids:
             raise ValueError("Unexpected private KV scrub")
         if private_kv.ENCRYPT_IDLE and not all(
             b in self._idle_private_kv.sealed for b in block_ids

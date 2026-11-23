@@ -244,10 +244,11 @@ class IdlePrivateKV:
                 del self.sealed[b]
             else:
                 self.sealed[b] = (owner, gen, nonce)
-        tenant_trace.emit(
-            "kv_aead_open" if opening else "kv_aead_seal",
-            tenant=owner,
-            refs=[[b, gen] for b, gen, _ in meta],
-            bytes=len(ids) * self.records * RECORD_BYTES,
-            layers=len(self.layers),
-        )
+        if not tenant_trace.TIMING:
+            tenant_trace.emit(
+                "kv_aead_open" if opening else "kv_aead_seal",
+                tenant=owner,
+                refs=[[b, gen] for b, gen, _ in meta],
+                bytes=len(ids) * self.records * RECORD_BYTES,
+                layers=len(self.layers),
+            )
