@@ -170,7 +170,7 @@ class EngineCore:
         )
         from vllm.v1 import private_kv
 
-        if private_kv.CANCEL_REUSE:
+        if private_kv.CANCEL_REUSE or private_kv.ENCRYPT_IDLE:
             from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
             if (
@@ -189,6 +189,28 @@ class EngineCore:
             self.scheduler.kv_cache_manager.block_pool.scrub_private_blocks = (
                 scrub_blocks
             )
+            if private_kv.ENCRYPT_IDLE:
+                if (
+                    private_kv.SHARED
+                    or not vllm_config.cache_config.enable_prefix_caching
+                    or vllm_config.scheduler_config.async_scheduling
+                    or not vllm_config.model_config.enforce_eager
+                    or len(kv_cache_config.kv_cache_groups) != 1
+                    or vllm_config.kv_transfer_config is not None
+                    or vllm_config.speculative_config is not None
+                ):
+                    raise ValueError(
+                        "Private KV encryption requires synchronous eager private-only GPU caching"
+                    )
+
+                def crypt_blocks(opening, refs):
+                    self.model_executor.collective_rpc(
+                        "crypt_idle_blocks", args=(opening, refs)
+                    )
+
+                self.scheduler.kv_cache_manager.block_pool.crypt_idle_blocks = (
+                    crypt_blocks
+                )
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion

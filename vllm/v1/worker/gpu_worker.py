@@ -746,12 +746,27 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
+    @torch.inference_mode()
+    def crypt_idle_blocks(self, opening, refs):
+        from vllm.v1 import private_kv
+        from vllm.v1.private_kv_aead import IdlePrivateKV
+
+        if not private_kv.ENCRYPT_IDLE:
+            raise ValueError("Private KV encryption disabled")
+        if not hasattr(self, "_idle_private_kv"):
+            self._idle_private_kv = IdlePrivateKV(self.model_runner, self.device)
+        self._idle_private_kv.transition(opening, refs)
+
     def scrub_private_blocks(self, block_ids: list[int]) -> dict:
         """Synchronous hand-off of private blocks for the guarded H100 profile."""
         from vllm.v1 import private_kv
 
-        if not private_kv.CANCEL_REUSE or not block_ids:
+        if not (private_kv.CANCEL_REUSE or private_kv.ENCRYPT_IDLE) or not block_ids:
             raise ValueError("Unexpected private KV scrub")
+        if private_kv.ENCRYPT_IDLE and not all(
+            b in self._idle_private_kv.sealed for b in block_ids
+        ):
+            raise ValueError("Private KV reassignment requires sealed, released blocks")
         runner = self.model_runner
         config = runner.kv_cache_config
         (group,) = config.kv_cache_groups
@@ -801,6 +816,9 @@ class Worker(WorkerBase):
         if nonzero_blocks():
             raise RuntimeError("Private KV scrub verification failed")
         torch.cuda.synchronize(self.device)
+        if private_kv.ENCRYPT_IDLE:
+            for block in block_ids:
+                del self._idle_private_kv.sealed[block]
         return dict(
             block_ids=block_ids,
             layers=len(layers),

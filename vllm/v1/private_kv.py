@@ -6,6 +6,7 @@ import os
 import re
 
 ENABLED = os.environ.get("CVMSERVE_PRIVATE_KV_GUARD") == "1"
+ENCRYPT_IDLE = os.environ.get("CVMSERVE_PRIVATE_KV_AEAD") == "1"
 _CHAT = re.compile(r"(chatcmpl-cvmserve-([0-9a-f]{64})-[0-9a-f]{32})(?:$|[-_])")
 
 

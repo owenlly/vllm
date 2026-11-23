@@ -170,6 +170,7 @@ class BlockPool:
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.scrub_private_blocks = None
+        self.crypt_idle_blocks = None
         self.shared_prefix = None
         self.private_grants = private_kv.Grants() if private_kv.ENABLED else None
         self.num_gpu_blocks = num_gpu_blocks
@@ -669,7 +670,7 @@ class BlockPool:
         if self.private_grants is not None and ret:
             if request_id is None:
                 raise private_kv.Denied("unattributed private allocation")
-            if private_kv.CANCEL_REUSE:
+            if private_kv.CANCEL_REUSE or private_kv.ENCRYPT_IDLE:
                 owner = private_kv.tenant_of(request_id)
                 previous = self.private_grants.current
                 if any(b.ref_cnt or b.is_null for b in ret):
@@ -679,7 +680,8 @@ class BlockPool:
                 changed = [
                     b.block_id
                     for b in ret
-                    if b.block_id in previous and previous[b.block_id][0] != owner
+                    if b.block_id in previous
+                    and (private_kv.ENCRYPT_IDLE or previous[b.block_id][0] != owner)
                 ]
                 if changed:
                     if self.scrub_private_blocks is None:
@@ -792,10 +794,21 @@ class BlockPool:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
+        if private_kv.ENCRYPT_IDLE:
+            self.transition_idle(False, blocks_to_evict_first + blocks_to_evict_last)
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
+
+    def transition_idle(self, opening, blocks):
+        refs = [
+            (b.block_id, *self.private_grants.current[b.block_id])
+            for b in blocks
+            if not b.is_null and b.ref_cnt == 0
+        ]
+        if refs:
+            self.crypt_idle_blocks(opening, refs)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """evict blocks from the prefix cache by their block IDs.

@@ -274,6 +274,9 @@ class SingleTypeKVCacheManager(ABC):
                 self.block_pool.private_grants.reuse_prefix(
                     request_id, [b.block_id for b in new_computed_blocks]
                 )
+            if self.block_pool.crypt_idle_blocks is not None:
+                # Ownership has been authorized above. Active blocks are already open.
+                self.block_pool.transition_idle(True, new_computed_blocks)
             self.block_pool.touch(new_computed_blocks)
         else:
             assert not any(new_computed_blocks), (
