@@ -3,6 +3,7 @@
 """Bind each experimental chat request to the peer of the live mTLS socket."""
 
 import hashlib
+import os
 import ssl
 from uuid import uuid4
 
@@ -28,6 +29,14 @@ class TenantH11Protocol(H11Protocol):
 
         async def authenticated_app(scope, receive, send):
             route = (scope["method"], scope["path"])
+            # Lab-only cache reset: the measured image pins a separate controller
+            # certificate. Inference customers cannot reset or force-abort work.
+            controller = os.environ.get("CVMSERVE_TIMING_ATTACK_CONTROLLER")
+            if (controller and tenant == controller
+                    and route == ("POST", "/reset_prefix_cache")
+                    and not scope.get("query_string")):
+                emit("timing_reset", tenant=tenant)
+                return await app(scope, receive, send)
             if route in (("GET", "/health"), ("GET", "/metrics")):
                 return await app(scope, receive, send)
             if route != ("POST", "/v1/chat/completions"):
