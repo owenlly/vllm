@@ -31,6 +31,15 @@ class Denied(RuntimeError):
     pass
 
 
+class PrefixOwnerDenied(Denied):
+    """A prefix hit offered pages the customer does not own; none was touched."""
+
+    def __init__(self, request_id, refs):
+        super().__init__("prefix owner mismatch")
+        self.request_id = request_id
+        self.refs = refs  # Offered (block, current owner, current generation).
+
+
 def tenant_of(request_id):
     fields = identity(request_id)
     if fields is None:
@@ -68,7 +77,10 @@ class Grants:
                 and read_refs[i] == (block, entry[1])
             )
             if entry is None or (entry[0] != owner and not shared):
-                raise Denied("prefix owner mismatch")
+                raise PrefixOwnerDenied(
+                    request_id,
+                    [(b, *self.current.get(b, (None, 0))) for b in ids],
+                )
             refs.append((block, entry[1]))
         self.requests.setdefault(request_id, []).extend(refs)
 

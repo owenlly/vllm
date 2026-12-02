@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.v1 import private_kv, tenant_trace
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -92,8 +93,6 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
-        from vllm.v1 import private_kv
-
         if private_kv.ENABLED:
             from vllm.v1.kv_cache_interface import FullAttentionSpec, iter_layer_specs
 
@@ -245,6 +244,8 @@ class Scheduler(SchedulerInterface):
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
         self.grammar_compile_error_reqs: set[str] = set()
+        # Requests offered another customer's prefix pages, finished the same way.
+        self.private_kv_denied_reqs: set[str] = set()
 
         # Encoder-related.
         # Calculate encoder cache size if applicable
@@ -1099,19 +1100,34 @@ class Scheduler(SchedulerInterface):
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
 
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
-                )
+                try:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                    )
+                except private_kv.PrefixOwnerDenied as denial:
+                    # Raised before any page was touched: end only this request.
+                    tenant_trace.emit(
+                        "private_admission_denied",
+                        request_id=request_id,
+                        reason=str(denial),
+                        refs=denial.refs,
+                    )
+                    if request.has_encoder_inputs:
+                        self.encoder_cache_manager.free(request)
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    self.private_kv_denied_reqs.add(request_id)
+                    continue
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -1397,8 +1413,6 @@ class Scheduler(SchedulerInterface):
                     if rid in pool.private_grants.reads
                 }
 
-        from vllm.v1 import private_kv
-
         if private_kv.CANCEL_REUSE:
             from vllm.v1 import kv_cancel_probe
 
@@ -1408,8 +1422,6 @@ class Scheduler(SchedulerInterface):
                     private_kv.tenant_of(req_id) == kv_cancel_probe.PEER
                     and kv_cancel_probe.matches_salt(req.cache_salt)
                 ):
-                    from vllm.v1 import tenant_trace
-
                     tenant_trace.emit(
                         "cancel_request_scheduled",
                         request_id=req_id,
@@ -2189,8 +2201,9 @@ class Scheduler(SchedulerInterface):
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.skipped_waiting.remove_requests(stopped_preempted_reqs)
 
-        error_req_ids = set(self.grammar_compile_error_reqs)
+        error_req_ids = self.grammar_compile_error_reqs | self.private_kv_denied_reqs
         self.grammar_compile_error_reqs.clear()
+        self.private_kv_denied_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
 
@@ -2537,8 +2550,6 @@ class Scheduler(SchedulerInterface):
                 )
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
-
-            from vllm.v1 import private_kv, tenant_trace
 
             if (
                 private_kv.CANCEL_REUSE

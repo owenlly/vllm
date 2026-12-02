@@ -9,7 +9,7 @@ from typing import Literal, overload
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1 import private_kv, tenant_trace
+from vllm.v1 import kv_reference_fault, private_kv, tenant_trace
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -175,6 +175,12 @@ class KVCacheManager:
             self.block_pool.shared_prefix = SharedPrefix(
                 self.block_pool, group.kv_cache_spec.block_size
             )
+        self.reference_fault = None
+        if kv_reference_fault.ENABLED:
+            (manager,) = self.coordinator.single_type_managers
+            self.reference_fault = kv_reference_fault.ReferenceFault(
+                self.block_pool, manager.req_to_blocks, manager.block_size
+            )
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -263,6 +269,12 @@ class KVCacheManager:
         # the single last token, because allocate_slots() requires
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
+        if self.reference_fault is not None:
+            pages = self.reference_fault.lookup(request)
+            if pages is not None:
+                blocks = [self.block_pool.blocks[p] for p in pages]
+                length = len(blocks) * self.reference_fault.block_size
+                return self.create_kv_cache_blocks((blocks,)), length, 0
         if self.block_pool.shared_prefix is not None:
             shared = self.block_pool.shared_prefix.lookup(request)
             if shared is not None:
@@ -618,9 +630,18 @@ class KVCacheManager:
                 for b in slots
                 if not self.block_pool.blocks[b].is_null
             ]
+        kept = (
+            self.reference_fault.release(
+                request, request.status == RequestStatus.FINISHED_ABORTED
+            )
+            if self.reference_fault is not None
+            else []
+        )
         if self.block_pool.private_grants is not None:
             self.block_pool.private_grants.release(request.request_id)
         self.coordinator.free(request.request_id)
+        if kept:
+            self.reference_fault.hand_out_next(kept)
         if tenant_trace.PRIVATE_OVERLAP:
             tenant_trace.emit(
                 "private_release_counts",
