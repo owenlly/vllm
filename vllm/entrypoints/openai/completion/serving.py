@@ -374,6 +374,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                             not delta_text
                             and not delta_token_ids
                             and not previous_num_tokens[i]
+                            and output.finish_reason is None
                         ):
                             # Chunked prefill case, don't return empty chunks
                             continue
