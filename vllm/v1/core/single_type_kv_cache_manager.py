@@ -335,6 +335,7 @@ class SingleTypeKVCacheManager(ABC):
             0, cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
         )
         allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        self.block_pool.attribute(request_id, allocated_blocks)
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -364,6 +365,7 @@ class SingleTypeKVCacheManager(ABC):
             # get_num_blocks_to_allocate.
             block_idx, source_block = self._partial_hit_reqs.pop(request_id)
             cow_block = self.block_pool.get_new_blocks(1)[0]
+            self.block_pool.attribute(request_id, [cow_block])
             self._apply_cow(request_id, block_idx, source_block, cow_block)
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)

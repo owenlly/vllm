@@ -32,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
+from vllm.v1 import kv_release
 from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     LookupResult,
@@ -46,6 +47,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
@@ -116,6 +118,72 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self.complete_write = self.complete_store
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
+        # CVMSERVE_KV_RELEASE: key -> customer whose request stored the block.
+        self._kv_release_owner: dict[OffloadKey, str | None] | None = (
+            {} if kv_release.ENABLED else None
+        )
+
+    def _zero_slots(self, slots: Iterable[int]) -> None:
+        flat = self._kv_memoryview.cast("B")
+        assert self._kv_memoryview.strides is not None
+        stride = self._kv_memoryview.strides[0]
+        blank = bytes(stride)
+        for slot in slots:
+            flat[slot * stride : (slot + 1) * stride] = blank
+
+    @override
+    def _free_block(self, block: BlockStatus) -> None:
+        if self._kv_release_owner is not None:
+            self._zero_slots([block.block_id])
+        super()._free_block(block)
+
+    @override
+    def prepare_store(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> PrepareStoreOutput | None:
+        output = super().prepare_store(keys, req_context)
+        if self._kv_release_owner is not None and output is not None:
+            for key in output.evicted_keys:
+                self._kv_release_owner.pop(key, None)
+            owner = kv_release.tenant_of(req_context.req_id)
+            for key in output.keys_to_store:
+                self._kv_release_owner[key] = owner
+        return output
+
+    @override
+    def reset_cache(self) -> None:
+        if self._kv_release_owner is not None:
+            self._zero_slots(range(self._num_allocated_blocks))
+            self._kv_release_owner.clear()
+        super().reset_cache()
+
+    def release_tenant(self, tenant: str) -> dict[str, int]:
+        """Drop one customer's idle blocks and zero their slots.
+
+        CVMSERVE_KV_RELEASE only. A block that is being written, or read by
+        a transfer, is left and counted.
+        """
+        assert self._kv_release_owner is not None
+        released: list[OffloadKey] = []
+        in_use = 0
+        owned = [k for k, owner in self._kv_release_owner.items() if owner == tenant]
+        for key in owned:
+            block = self._policy.get(key)
+            if block is None:
+                del self._kv_release_owner[key]
+            elif block.ref_cnt != 0:
+                in_use += 1
+            else:
+                self._policy.remove(key)
+                self._num_evictable_cache_blocks -= 1
+                self._free_block(block)
+                del self._kv_release_owner[key]
+                released.append(key)
+        if released and self.events is not None:
+            self.events.append(
+                OffloadingEvent(keys=released, medium=self.medium, removed=True)
+            )
+        return {"cpu_slots_released": len(released), "cpu_slots_in_use": in_use}
 
     def get_kv_memoryview(self) -> memoryview:
         """Return the memoryview over the primary tier's KV cache buffer.
@@ -899,6 +967,14 @@ class TieringOffloadingManager(OffloadingManager):
         for req_id in finished_req_ids:
             del self._req_state[req_id]
         self._processed_jobs_this_step = False
+
+    def release_tenant(self, tenant: str) -> dict[str, int]:
+        """Drop one customer's idle blocks from the primary tier.
+
+        CVMSERVE_KV_RELEASE only. Secondary tiers keep their copies.
+        """
+        self._process_finished_jobs()
+        return self.primary_tier.release_tenant(tenant)
 
     @override
     def get_stats(self) -> OffloadingConnectorStats | None:

@@ -11,7 +11,7 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
-from vllm.v1 import private_kv, tenant_trace
+from vllm.v1 import kv_release, private_kv, tenant_trace
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -173,6 +173,7 @@ class BlockPool:
         self.crypt_idle_blocks = None
         self.shared_prefix = None
         self.private_grants = private_kv.Grants() if private_kv.ENABLED else None
+        self.kv_release = kv_release.GpuPages() if kv_release.ENABLED else None
         self.num_gpu_blocks = num_gpu_blocks
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
@@ -667,6 +668,13 @@ class BlockPool:
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
+        if self.kv_release is not None and ret:
+            # A free block that still holds content was in the prefix cache
+            # until now; it is evicted below.
+            ids = [b.block_id for b in ret]
+            self.kv_release.unreachable(ids)
+            self.kv_release.handed(request_id, ids)
+
         if self.private_grants is not None and ret:
             if request_id is None:
                 raise private_kv.Denied("unattributed private allocation")
@@ -714,6 +722,14 @@ class BlockPool:
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         return ret
+
+    def attribute(self, request_id: str, blocks: Sequence[KVCacheBlock]) -> None:
+        """Name the request for blocks that were handed out without one.
+
+        CVMSERVE_KV_RELEASE only; a no-op otherwise.
+        """
+        if self.kv_release is not None:
+            self.kv_release.handed(request_id, [b.block_id for b in blocks])
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """
@@ -796,6 +812,9 @@ class BlockPool:
 
         if private_kv.TRACK_IDLE:
             self.transition_idle(False, blocks_to_evict_first + blocks_to_evict_last)
+        if self.kv_release is not None:
+            # No request holds these and no cache entry leads to them.
+            self.kv_release.unreachable([b.block_id for b in blocks_to_evict_first])
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
@@ -832,6 +851,29 @@ class BlockPool:
             )
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
+            if self.kv_release is not None and not block.ref_cnt and not block.is_null:
+                self.kv_release.unreachable([block_id])
+
+    def release_tenant(self, tenant: str) -> dict[str, int]:
+        """Drop one customer's idle blocks from the prefix cache and zero them.
+
+        CVMSERVE_KV_RELEASE only. A block that a request still holds is left
+        and counted; it is zeroed when that request frees it, unless it is
+        cached again by then.
+        """
+        assert self.kv_release is not None
+        released, in_use = [], 0
+        for block_id in self.kv_release.of(tenant):
+            block = self.blocks[block_id]
+            if self._is_shared(block):
+                continue
+            if block.ref_cnt:
+                in_use += 1
+                continue
+            self._maybe_evict_cached_block(block)
+            released.append(block_id)
+        self.kv_release.unreachable(released)
+        return {"gpu_blocks_released": len(released), "gpu_blocks_in_use": in_use}
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -860,6 +902,10 @@ class BlockPool:
         # Remove all hashes from all blocks.
         for block in self.blocks:
             block.reset_hash()
+
+        if self.kv_release is not None:
+            # Every block is free here, so nothing written is reachable.
+            self.kv_release.unreachable(list(self.kv_release.owner))
 
         if self.metrics_collector:
             self.metrics_collector.reset()

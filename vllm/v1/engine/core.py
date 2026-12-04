@@ -226,6 +226,24 @@ class EngineCore:
                 self.scheduler.kv_cache_manager.block_pool.crypt_idle_blocks = (
                     crypt_blocks
                 )
+        from vllm.v1 import kv_release
+
+        if kv_release.ENABLED:
+            from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+            if (
+                type(self.model_executor) is not UniProcExecutor
+                or vllm_config.scheduler_config.async_scheduling
+            ):
+                raise ValueError(
+                    "CVMSERVE_KV_RELEASE requires the synchronous single-process "
+                    "GPU executor"
+                )
+
+            def zero_blocks(ids):
+                self.model_executor.collective_rpc("zero_kv_blocks", args=(ids,))
+
+            self.scheduler.kv_cache_manager.block_pool.kv_release.zero = zero_blocks
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion

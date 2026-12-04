@@ -2751,6 +2751,25 @@ class Scheduler(SchedulerInterface):
 
         return True
 
+    def release_tenant(self, tenant: str) -> dict[str, int]:
+        """Drop one customer's idle KV pages from the GPU prefix cache and from
+        the offload CPU tier, zeroing them (CVMSERVE_KV_RELEASE).
+
+        Pages that a running request or a transfer still holds are left and
+        counted. Secondary offload tiers keep their copies.
+        """
+        from vllm.v1 import kv_release
+
+        if not kv_release.ENABLED:
+            raise ValueError("CVMSERVE_KV_RELEASE is off")
+        report = self.kv_cache_manager.block_pool.release_tenant(tenant)
+        manager = getattr(
+            getattr(self.connector, "connector_scheduler", None), "manager", None
+        )
+        if hasattr(manager, "release_tenant"):
+            report |= manager.release_tenant(tenant)
+        return report
+
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 

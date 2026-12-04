@@ -757,6 +757,14 @@ class Worker(WorkerBase):
             self._idle_private_kv = IdlePrivateKV(self.model_runner, self.device)
         self._idle_private_kv.transition(opening, refs)
 
+    def zero_kv_blocks(self, block_ids: list[int]) -> None:
+        """Zero KV blocks whose content was released (CVMSERVE_KV_RELEASE)."""
+        runner = self.model_runner
+        if not hasattr(runner, "_kv_block_zeroer"):
+            runner._init_kv_zero_meta()
+        runner._zero_block_ids(block_ids)
+        torch.cuda.synchronize(self.device)
+
     def scrub_private_blocks(self, block_ids: list[int]) -> dict:
         """Synchronous hand-off of private blocks for the guarded H100 profile."""
         from vllm.v1 import private_kv
