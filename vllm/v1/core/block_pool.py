@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.v1 import kv_release, private_kv, tenant_trace
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
+    BlockHashList,
     BlockHash,
     BlockHashWithGroupId,
     ExternalBlockHash,
@@ -592,6 +593,9 @@ class BlockPool:
                 is not None
             ):
                 removed_hashes.append(block_hash)
+        if self.private_grants is not None:
+            for block_hash in block_hashes:
+                self.private_grants.cached.pop((block_hash, block.block_id), None)
         block.reset_hash()
         return removed_hashes
 
@@ -631,6 +635,19 @@ class BlockPool:
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        if self.private_grants is not None:
+            self.private_grants.cache(block_hash_with_group_id, block.block_id)
+
+    def prefix_refs(
+        self, block_hashes: BlockHashList, blocks: Sequence[KVCacheBlock], size: int
+    ) -> tuple[tuple[int, int], ...]:
+        """(Block, generation its cache entry was made at) of a single-group hit."""
+        assert self.private_grants is not None
+        hashes = resolve_block_hashes(block_hashes, self.hash_block_size, size)
+        return self.private_grants.prefix_refs(
+            (make_block_hash_with_group_id(hashes[i], 0) for i in range(len(blocks))),
+            [b.block_id for b in blocks],
+        )
 
     def move_block_hashes(
         self,
@@ -898,6 +915,8 @@ class BlockPool:
         # Remove all hashes so that no new blocks will hit.
         self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block.clear()
+        if self.private_grants is not None:
+            self.private_grants.cached.clear()
 
         # Remove all hashes from all blocks.
         for block in self.blocks:

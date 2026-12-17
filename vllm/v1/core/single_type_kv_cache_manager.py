@@ -270,12 +270,9 @@ class SingleTypeKVCacheManager(ABC):
 
         # Touch the computed blocks to make sure they won't be evicted.
         if self.enable_caching:
-            if self.block_pool.private_grants is not None:
-                self.block_pool.private_grants.reuse_prefix(
-                    request_id, [b.block_id for b in new_computed_blocks]
-                )
             if self.block_pool.crypt_idle_blocks is not None:
-                # Ownership has been authorized above. Active blocks are already open.
+                # KVCacheManager.allocate_slots authorized the references.
+                # Active blocks are already open.
                 self.block_pool.transition_idle(True, new_computed_blocks)
             self.block_pool.touch(new_computed_blocks)
         else:

@@ -49,7 +49,7 @@ class ReferenceFault:
         self.sources = {}  # Request ID -> tenant of a source request.
         # (Tenant, role) -> [page, owner, generation] of its cancelled request.
         self.kept = {}
-        self.given = {}  # Request ID -> page numbers its lookups return.
+        self.given = {}  # Request ID -> (page, generation) its lookups return.
         self.cycling = {}  # Kept recycled page not yet given back -> its tenant.
 
     def _owners(self, pages):
@@ -59,7 +59,10 @@ class ReferenceFault:
         return [[p, *grants.current.get(p, (None, 0))] for p in pages]
 
     def lookup(self, request):
-        """Page numbers to report as the request's cached prefix, or None."""
+        """References to report as the request's cached prefix, or None.
+
+        Kept pages come with the generation they had when they were kept.
+        """
         if request.request_id in self.given:
             return self.given[request.request_id]
         tenant, name = role(request.request_id, request.cache_salt)
@@ -95,17 +98,20 @@ class ReferenceFault:
                 role=name,
             )
             return None
-        self.given[request.request_id] = pages
+        owners = self._owners(pages)
+        self.given[request.request_id] = [
+            (p, generation) for p, _, generation in kept or owners
+        ]
         tenant_trace.emit(
             "reference_fault_injected",
             request_id=request.request_id,
             role=name,
             origin=origin,
             pages=pages,
-            owners=self._owners(pages),
+            owners=owners,
             kept=kept,
         )
-        return pages
+        return self.given[request.request_id]
 
     def release(self, request, aborted):
         """Forget the request; return its pages that are to be handed out next."""

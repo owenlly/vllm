@@ -1121,6 +1121,7 @@ class Scheduler(SchedulerInterface):
                         request_id=request_id,
                         reason=str(denial),
                         refs=denial.refs,
+                        offered=denial.offered,
                     )
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)

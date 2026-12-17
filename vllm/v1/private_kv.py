@@ -34,10 +34,19 @@ class Denied(RuntimeError):
 class PrefixOwnerDenied(Denied):
     """A prefix hit offered pages the customer does not own; none was touched."""
 
-    def __init__(self, request_id, refs):
-        super().__init__("prefix owner mismatch")
+    reason = "prefix owner mismatch"
+
+    def __init__(self, request_id, refs, offered=None):
+        super().__init__(self.reason)
         self.request_id = request_id
         self.refs = refs  # Offered (block, current owner, current generation).
+        self.offered = offered  # The (block, generation) the hit handed over.
+
+
+class StalePrefixDenied(PrefixOwnerDenied):
+    """A prefix hit offered an allocation that has ended; none was touched."""
+
+    reason = "stale prefix reference"
 
 
 def tenant_of(request_id):
@@ -52,6 +61,8 @@ class Grants:
         self.current = {}  # Physical block -> (owner, allocation generation).
         self.reads = {}  # Checked content, ACL, and ordered shared generations.
         self.requests = {}  # Request -> ordered references captured at admission.
+        # (Prefix hash, block) -> generation when that cache entry was made.
+        self.cached = {}
 
     def allocate(self, request_id, ids):
         owner = tenant_of(request_id)
@@ -63,10 +74,27 @@ class Grants:
         self.requests.setdefault(request_id, []).extend(refs)
         return refs
 
-    def reuse_prefix(self, request_id, ids):
+    def cache(self, key, block):
+        entry = self.current.get(block)
+        if entry is not None:
+            self.cached[key, block] = entry[1]
+
+    def prefix_refs(self, keys, ids):
+        """The references a prefix hit hands over; generation 0 is never valid."""
+        return tuple(
+            (block, self.cached.get((key, block), 0)) for key, block in zip(keys, ids)
+        )
+
+    def reuse_prefix(self, request_id, ids, offered):
+        """Admit prefix pages under the references their lookup handed over.
+
+        The generations come from `offered`, recorded when each cache entry was
+        made. They are compared with `current` and never read from it.
+        """
         owner = tenant_of(request_id)
-        refs = []
+        refs = list(offered or ())
         read_refs = self.reads.get(request_id, [])
+        stale = [b for b, _ in refs] != list(ids)
         for i, block in enumerate(ids):
             entry = self.current.get(block)
             shared = (
@@ -77,12 +105,14 @@ class Grants:
                 and read_refs[i] == (block, entry[1])
             )
             if entry is None or (entry[0] != owner and not shared):
-                raise PrefixOwnerDenied(
-                    request_id,
-                    [(b, *self.current.get(b, (None, 0))) for b in ids],
-                )
-            refs.append((block, entry[1]))
+                raise PrefixOwnerDenied(request_id, self._rows(ids), refs)
+            stale = stale or refs[i][1] != entry[1]
+        if stale:
+            raise StalePrefixDenied(request_id, self._rows(ids), refs)
         self.requests.setdefault(request_id, []).extend(refs)
+
+    def _rows(self, ids):
+        return [(b, *self.current.get(b, (None, 0))) for b in ids]
 
     def release(self, request_id):
         self.reads.pop(request_id, None)

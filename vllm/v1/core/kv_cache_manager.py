@@ -54,13 +54,23 @@ class KVCacheBlocks:
       (a precomputed KVCacheBlocks is in KVCacheManager to avoid GC overhead)
     """
 
+    prefix_refs: tuple[tuple[int, int], ...] | None = None
+    """
+    CVMSERVE_PRIVATE_KV_GUARD: for a prefix-cache lookup result, the
+    (block ID, allocation generation) recorded when each cache entry was made.
+    Admission compares them with the current allocations.
+    """
+
     def __add__(self, other: "KVCacheBlocks") -> "KVCacheBlocks":
         """Adds two KVCacheBlocks instances."""
         return KVCacheBlocks(
             tuple(
                 list(itertools.chain(blk1, blk2))
                 for blk1, blk2 in zip(self.blocks, other.blocks)
-            )
+            ),
+            None
+            if self.prefix_refs is None or other.prefix_refs is None
+            else self.prefix_refs + other.prefix_refs,
         )
 
     @overload
@@ -270,16 +280,23 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         if self.reference_fault is not None:
-            pages = self.reference_fault.lookup(request)
-            if pages is not None:
-                blocks = [self.block_pool.blocks[p] for p in pages]
+            given = self.reference_fault.lookup(request)
+            if given is not None:
+                blocks = [self.block_pool.blocks[p] for p, _ in given]
                 length = len(blocks) * self.reference_fault.block_size
-                return self.create_kv_cache_blocks((blocks,)), length, 0
+                return self.create_kv_cache_blocks((blocks,), tuple(given)), length, 0
         if self.block_pool.shared_prefix is not None:
             shared = self.block_pool.shared_prefix.lookup(request)
             if shared is not None:
-                length = len(shared) * self.block_pool.shared_prefix.block_size
-                return self.create_kv_cache_blocks((shared,)), length, 0
+                size = self.block_pool.shared_prefix.block_size
+                published = self.block_pool.private_grants.reads[request.request_id]
+                refs = tuple(published) + self.block_pool.prefix_refs(
+                    request.block_hashes[len(published) :],
+                    shared[len(published) :],
+                    size,
+                )
+                blocks = self.create_kv_cache_blocks((shared,), refs)
+                return blocks, len(shared) * size, 0
         max_cache_hit_length = request.num_tokens - 1
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
@@ -315,7 +332,14 @@ class KVCacheManager:
             num_new_computed_tokens + num_uncached if num_uncached else 0
         )
 
-        blocks = self.create_kv_cache_blocks(computed_blocks)
+        refs = None
+        if self.block_pool.private_grants is not None and any(computed_blocks):
+            refs = self.block_pool.prefix_refs(
+                request.block_hashes,
+                computed_blocks[0],
+                self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size,
+            )
+        blocks = self.create_kv_cache_blocks(computed_blocks, refs)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
 
     def get_computed_blocks_for_connector(
@@ -560,6 +584,16 @@ class KVCacheManager:
         ):
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
+            if self.block_pool.private_grants is not None and any(
+                new_computed_block_list
+            ):
+                # Raises before any page is touched or counted.
+                assert new_computed_blocks is not None
+                self.block_pool.private_grants.reuse_prefix(
+                    request.request_id,
+                    [b.block_id for b in new_computed_block_list[0]],
+                    new_computed_blocks.prefix_refs,
+                )
             self.coordinator.allocate_new_computed_blocks(
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,
@@ -846,10 +880,14 @@ class KVCacheManager:
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(
-        self, blocks: tuple[list[KVCacheBlock], ...]
+        self,
+        blocks: tuple[list[KVCacheBlock], ...],
+        prefix_refs: tuple[tuple[int, int], ...] | None = None,
     ) -> KVCacheBlocks:
         # Only create new KVCacheBlocks for non-empty blocks
-        return KVCacheBlocks(blocks) if any(blocks) else self.empty_kv_cache_blocks
+        if not any(blocks):
+            return self.empty_kv_cache_blocks
+        return KVCacheBlocks(blocks, prefix_refs)
 
     def truncate_computed_blocks(
         self, blocks: KVCacheBlocks, num_computed_tokens: int
@@ -882,7 +920,10 @@ class KVCacheManager:
             else:
                 assert num_blocks <= len(group_blocks)
             truncated.append(list(group_blocks[:num_blocks]))
-        return self.create_kv_cache_blocks(tuple(truncated))
+        refs = blocks.prefix_refs
+        if refs is not None:
+            refs = refs[: len(truncated[0])]
+        return self.create_kv_cache_blocks(tuple(truncated), refs)
 
     def take_new_block_ids(self) -> list[int]:
         """Drain and return new attention block IDs for zeroing."""
