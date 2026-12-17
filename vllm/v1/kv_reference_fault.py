@@ -11,6 +11,10 @@ customer's certificate digest, so a customer can only mark its own requests:
 - ``reference-fault-stale``: when such a request is cancelled, its pages go to
   the front of the free queue and their numbers are kept. The same customer's
   next request with this salt is given those numbers again.
+- ``reference-fault-recycled``: as stale, and the kept pages also return to the
+  front of the free queue each time another customer's request releases them,
+  so they can pass to another customer and back. The retry is then given the
+  numbers of pages that were reassigned and belong to the same customer again.
 """
 
 import os
@@ -22,6 +26,8 @@ ENABLED = os.environ.get("CVMSERVE_TEST_KV_REFERENCE_FAULT") == "1"
 SOURCE = "reference-fault-source"
 FOREIGN = "reference-fault-foreign"
 STALE = "reference-fault-stale"
+RECYCLED = "reference-fault-recycled"
+KEPT = (STALE, RECYCLED)
 
 
 def role(request_id, cache_salt):
@@ -29,7 +35,7 @@ def role(request_id, cache_salt):
     if fields is None:
         return None, None
     tenant = fields["tenant"]
-    for name in (SOURCE, FOREIGN, STALE):
+    for name in (SOURCE, FOREIGN, *KEPT):
         if cache_salt == f"{tenant}:{name}":
             return tenant, name
     return tenant, None
@@ -41,13 +47,15 @@ class ReferenceFault:
         self.req_to_blocks = req_to_blocks
         self.block_size = block_size
         self.sources = {}  # Request ID -> tenant of a source request.
-        self.kept = {}  # Tenant -> page numbers of its cancelled stale request.
+        # (Tenant, role) -> [page, owner, generation] of its cancelled request.
+        self.kept = {}
         self.given = {}  # Request ID -> page numbers its lookups return.
+        self.cycling = {}  # Kept recycled page not yet given back -> its tenant.
 
     def _owners(self, pages):
         grants = self.pool.private_grants
         if grants is None:
-            return None
+            return [[p, None, 0] for p in pages]
         return [[p, *grants.current.get(p, (None, 0))] for p in pages]
 
     def lookup(self, request):
@@ -57,14 +65,18 @@ class ReferenceFault:
         tenant, name = role(request.request_id, request.cache_salt)
         if name == SOURCE:
             self.sources[request.request_id] = tenant
-        if name not in (FOREIGN, STALE):
+        if name not in (FOREIGN, *KEPT):
             return None
         count = (request.num_tokens - 1) // self.block_size
-        pages = origin = None
-        if name == STALE:
-            if tenant not in self.kept:
-                return None  # The first stale request looks up normally.
-            pages, origin = self.kept.pop(tenant)[:count], "cancelled"
+        pages = origin = kept = None
+        if name in KEPT:
+            if (tenant, name) not in self.kept:
+                return None  # The first such request looks up normally.
+            kept = self.kept.pop((tenant, name))
+            for page, _, _ in kept:
+                self.cycling.pop(page, None)
+            kept = kept[:count]
+            pages, origin = [p for p, _, _ in kept], "cancelled"
         else:
             for source, owner in reversed(self.sources.items()):
                 blocks = self.req_to_blocks.get(source, [])[:count]
@@ -91,23 +103,30 @@ class ReferenceFault:
             origin=origin,
             pages=pages,
             owners=self._owners(pages),
+            kept=kept,
         )
         return pages
 
     def release(self, request, aborted):
-        """Forget the request; return its pages if they are to be kept."""
+        """Forget the request; return its pages that are to be handed out next."""
         self.given.pop(request.request_id, None)
         self.sources.pop(request.request_id, None)
         tenant, name = role(request.request_id, request.cache_salt)
         blocks = self.req_to_blocks.get(request.request_id, [])
-        if name != STALE or not aborted or not blocks:
-            return []
-        self.kept[tenant] = [b.block_id for b in blocks]
+        if name not in KEPT or not aborted or not blocks:
+            return [
+                b for b in blocks if self.cycling.get(b.block_id, tenant) != tenant
+            ]
+        pages = [b.block_id for b in blocks]
+        self.kept[tenant, name] = self._owners(pages)
+        if name == RECYCLED:
+            self.cycling.update(dict.fromkeys(pages, tenant))
         tenant_trace.emit(
             "reference_fault_kept",
             request_id=request.request_id,
-            pages=self.kept[tenant],
-            owners=self._owners(self.kept[tenant]),
+            role=name,
+            pages=pages,
+            owners=self.kept[tenant, name],
         )
         return list(blocks)
 
