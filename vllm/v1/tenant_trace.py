@@ -5,6 +5,7 @@
 import json
 import os
 
+from vllm.v1 import kv_event_log
 from vllm.v1.private_kv import identity as identity
 
 ENABLED = os.environ.get("CVMSERVE_TRACE_KV") == "1"
@@ -17,7 +18,21 @@ CONCURRENT_TIMING = os.environ.get("CVMSERVE_CONCURRENT_PREFIX_TIMING") == "1"
 def emit(event, **fields):
     if TIMING and event in ("private_allocation", "shared_release"):
         return
+    if kv_event_log.ENABLED:
+        kv_event_log.write(event, fields)
+        return
     print("CVMSERVE_TRACE " + json.dumps({"event": event, **fields}), flush=True)
+
+
+def admission_denied(request_id, denial):
+    """A prefix hit refused before the request touched any page."""
+    emit(
+        "private_admission_denied",
+        request_id=request_id,
+        reason=str(denial),
+        refs=denial.refs,
+        offered=denial.offered,
+    )
 
 
 def allocation(event, request_id, blocks):
@@ -71,7 +86,9 @@ def accepted_rows(batch, rows, refs):
     active = {}
     for req_id, actual, factor, size, start, count in rows:
         active[req_id] = refs[req_id]
-        if previous.get(req_id) != refs[req_id]:
+        # The complete record names every upload, also of an unchanged table.
+        op = {"op": kv_event_log.upload(req_id)} if kv_event_log.ENABLED else {}
+        if op or previous.get(req_id) != refs[req_id]:
             emit(
                 "private_submit",
                 request_id=req_id,
@@ -81,5 +98,6 @@ def accepted_rows(batch, rows, refs):
                 size=size,
                 start=start,
                 count=count,
+                **op,
             )
     batch._private_kv_previous = active

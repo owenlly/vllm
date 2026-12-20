@@ -9,7 +9,7 @@ from typing import Literal, overload
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1 import kv_reference_fault, private_kv, tenant_trace
+from vllm.v1 import kv_event_log, kv_reference_fault, private_kv, tenant_trace
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -59,6 +59,11 @@ class KVCacheBlocks:
     CVMSERVE_PRIVATE_KV_GUARD: for a prefix-cache lookup result, the
     (block ID, allocation generation) recorded when each cache entry was made.
     Admission compares them with the current allocations.
+    """
+
+    prefix_entry: str | None = None
+    """
+    CVMSERVE_KV_EVENT_LOG: the published entry an ordinary lookup result cites.
     """
 
     def __add__(self, other: "KVCacheBlocks") -> "KVCacheBlocks":
@@ -332,14 +337,17 @@ class KVCacheManager:
             num_new_computed_tokens + num_uncached if num_uncached else 0
         )
 
-        refs = None
+        refs = entry = None
         if self.block_pool.private_grants is not None and any(computed_blocks):
+            size = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
             refs = self.block_pool.prefix_refs(
-                request.block_hashes,
-                computed_blocks[0],
-                self.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size,
+                request.block_hashes, computed_blocks[0], size
             )
-        blocks = self.create_kv_cache_blocks(computed_blocks, refs)
+            if kv_event_log.ENABLED:
+                entry = self.block_pool.prefix_entry(
+                    request.block_hashes, computed_blocks[0], size, refs
+                )
+        blocks = self.create_kv_cache_blocks(computed_blocks, refs, entry)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
 
     def get_computed_blocks_for_connector(
@@ -589,11 +597,26 @@ class KVCacheManager:
             ):
                 # Raises before any page is touched or counted.
                 assert new_computed_blocks is not None
+                ids = [b.block_id for b in new_computed_block_list[0]]
+                refs = new_computed_blocks.prefix_refs
+                if kv_event_log.ENABLED and new_computed_blocks.prefix_entry:
+                    # The test hook's own record stands for its lookups.
+                    tenant_trace.emit(
+                        "private_prefix_offer",
+                        request_id=request.request_id,
+                        entry=new_computed_blocks.prefix_entry,
+                        refs=refs,
+                        block_ids=ids,
+                    )
                 self.block_pool.private_grants.reuse_prefix(
-                    request.request_id,
-                    [b.block_id for b in new_computed_block_list[0]],
-                    new_computed_blocks.prefix_refs,
+                    request.request_id, ids, refs
                 )
+                if kv_event_log.ENABLED:
+                    tenant_trace.emit(
+                        "private_prefix_admitted",
+                        request_id=request.request_id,
+                        refs=refs,
+                    )
             self.coordinator.allocate_new_computed_blocks(
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,
@@ -883,11 +906,12 @@ class KVCacheManager:
         self,
         blocks: tuple[list[KVCacheBlock], ...],
         prefix_refs: tuple[tuple[int, int], ...] | None = None,
+        prefix_entry: str | None = None,
     ) -> KVCacheBlocks:
         # Only create new KVCacheBlocks for non-empty blocks
         if not any(blocks):
             return self.empty_kv_cache_blocks
-        return KVCacheBlocks(blocks, prefix_refs)
+        return KVCacheBlocks(blocks, prefix_refs, prefix_entry)
 
     def truncate_computed_blocks(
         self, blocks: KVCacheBlocks, num_computed_tokens: int
@@ -923,7 +947,8 @@ class KVCacheManager:
         refs = blocks.prefix_refs
         if refs is not None:
             refs = refs[: len(truncated[0])]
-        return self.create_kv_cache_blocks(tuple(truncated), refs)
+        # A shorter prefix of a published entry still cites that entry.
+        return self.create_kv_cache_blocks(tuple(truncated), refs, blocks.prefix_entry)
 
     def take_new_block_ids(self) -> list[int]:
         """Drain and return new attention block IDs for zeroing."""

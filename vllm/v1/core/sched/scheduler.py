@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -31,7 +32,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.utils import get_mm_features_in_window
-from vllm.v1 import private_kv, tenant_trace
+from vllm.v1 import kv_event_log, private_kv, tenant_trace
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -116,6 +117,19 @@ class Scheduler(SchedulerInterface):
                 )
             ):
                 raise ValueError("Unsupported configuration for private KV submission")
+        if kv_event_log.ENABLED:
+            # Every trace line must be one the complete record defines.
+            if (
+                not (private_kv.ENABLED and private_kv.CANCEL_REUSE)
+                or not tenant_trace.ENABLED
+                or tenant_trace.TIMING
+                or tenant_trace.PRIVATE_OVERLAP
+                or private_kv.SHARED
+                or private_kv.TRACK_IDLE
+                or os.environ.get("CVMSERVE_TEST_PRIVATE_KV_GUARD") == "1"
+            ):
+                raise ValueError("Unsupported configuration for the KV event log")
+            kv_event_log.begin(len(kv_cache_config.kv_cache_groups[0].layer_names))
         self.log_stats = log_stats
         self.observability_config = vllm_config.observability_config
         self.spec_decode_metrics_level = (
@@ -1116,13 +1130,7 @@ class Scheduler(SchedulerInterface):
                     )
                 except private_kv.PrefixOwnerDenied as denial:
                     # Raised before any page was touched: end only this request.
-                    tenant_trace.emit(
-                        "private_admission_denied",
-                        request_id=request_id,
-                        reason=str(denial),
-                        refs=denial.refs,
-                        offered=denial.offered,
-                    )
+                    tenant_trace.admission_denied(request_id, denial)
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
                     request_queue.pop_request()

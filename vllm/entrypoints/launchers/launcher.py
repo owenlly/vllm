@@ -25,6 +25,7 @@ from vllm.tool_parsers import ToolParserManager
 from vllm.tracing import instrument
 from vllm.utils.network_utils import find_process_using_port, is_valid_ipv6_address
 from vllm.utils.system_utils import set_ulimit
+from vllm.v1 import kv_event_log
 from vllm.version import __version__ as VLLM_VERSION
 
 from .utils.constants import (
@@ -154,6 +155,9 @@ async def serve_http(
             mode,
             timeout,
         )
+        if kv_event_log.ENABLED:
+            # The engine core may be killed before its own shutdown runs.
+            kv_event_log.end()
 
         await loop.run_in_executor(
             None, partial(engine_client.shutdown, timeout=timeout)

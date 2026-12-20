@@ -11,7 +11,7 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
-from vllm.v1 import kv_release, private_kv, tenant_trace
+from vllm.v1 import kv_event_log, kv_release, private_kv, tenant_trace
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHashList,
@@ -275,6 +275,7 @@ class BlockPool:
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
+        cached_keys = []
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix-caching
@@ -302,8 +303,22 @@ class BlockPool:
                 blk,
                 num_tokens=num_hash_tokens,
             )
+            cached_keys.append((block_hash_with_group_id, blk.block_id))
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
+
+        if kv_event_log.ENABLED and self.private_grants is not None and cached_keys:
+            name = kv_event_log.entry()
+            refs = self.private_grants.publish(
+                request.request_id, cached_keys, num_full_blocks, name
+            )
+            if refs is not None:
+                tenant_trace.emit(
+                    "private_prefix_publish",
+                    request_id=request.request_id,
+                    entry=name,
+                    refs=refs,
+                )
 
         if self.enable_kv_cache_events:
             if num_cached_blocks == 0:
@@ -595,7 +610,7 @@ class BlockPool:
                 removed_hashes.append(block_hash)
         if self.private_grants is not None:
             for block_hash in block_hashes:
-                self.private_grants.cached.pop((block_hash, block.block_id), None)
+                self.private_grants.uncache((block_hash, block.block_id))
         block.reset_hash()
         return removed_hashes
 
@@ -648,6 +663,20 @@ class BlockPool:
             (make_block_hash_with_group_id(hashes[i], 0) for i in range(len(blocks))),
             [b.block_id for b in blocks],
         )
+
+    def prefix_entry(
+        self,
+        block_hashes: BlockHashList,
+        blocks: Sequence[KVCacheBlock],
+        size: int,
+        refs: tuple[tuple[int, int], ...],
+    ) -> str:
+        """CVMSERVE_KV_EVENT_LOG: the published entry a single-group hit cites."""
+        assert self.private_grants is not None
+        hashes = resolve_block_hashes(block_hashes, self.hash_block_size, size)
+        key = make_block_hash_with_group_id(hashes[len(blocks) - 1], 0)
+        name = self.private_grants.published_entry((key, blocks[-1].block_id), refs)
+        return name or kv_event_log.unpublished()
 
     def move_block_hashes(
         self,
@@ -916,7 +945,7 @@ class BlockPool:
         self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block.clear()
         if self.private_grants is not None:
-            self.private_grants.cached.clear()
+            self.private_grants.forget_cache()
 
         # Remove all hashes from all blocks.
         for block in self.blocks:

@@ -136,7 +136,7 @@ from vllm.utils.torch_utils import (
     current_stream,
     kv_cache_dtype_str_to_dtype,
 )
-from vllm.v1 import private_kv, tenant_trace
+from vllm.v1 import kv_event_log, private_kv, tenant_trace
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -4591,6 +4591,10 @@ class GPUModelRunner(
 
             if scheduler_output.private_cancel_probe is not None:
                 kv_cancel_probe.finish(scheduler_output.private_cancel_probe)
+            if kv_event_log.ENABLED:
+                # Wait for the device itself: returning from the forward call
+                # only means the work was queued.
+                kv_event_log.gpu_complete(lambda: torch.cuda.synchronize(self.device))
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:

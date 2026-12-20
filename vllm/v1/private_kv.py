@@ -63,6 +63,10 @@ class Grants:
         self.requests = {}  # Request -> ordered references captured at admission.
         # (Prefix hash, block) -> generation when that cache entry was made.
         self.cached = {}
+        # CVMSERVE_KV_EVENT_LOG: (prefix hash, block) -> published entry name,
+        # and entry name -> [its ordered references, cache entries naming it].
+        self.entries = {}
+        self.published = {}
 
     def allocate(self, request_id, ids):
         owner = tenant_of(request_id)
@@ -78,6 +82,45 @@ class Grants:
         entry = self.current.get(block)
         if entry is not None:
             self.cached[key, block] = entry[1]
+
+    def uncache(self, key):
+        self.cached.pop(key, None)
+        name = self.entries.pop(key, None)
+        if name is not None:
+            self.published[name][1] -= 1
+            if not self.published[name][1]:
+                del self.published[name]
+
+    def forget_cache(self):
+        self.cached.clear()
+        self.entries.clear()
+        self.published.clear()
+
+    def publish(self, request_id, keys, count, name):
+        """Name the request's first `count` pages as one immutable entry.
+
+        Returns the entry's references, or None when no cache entry is new or
+        the request's references do not line up with its pages.
+        """
+        new = [k for k in keys if k in self.cached and k not in self.entries]
+        refs = tuple(self.requests.get(request_id, ())[:count])
+        pages = dict(refs)
+        if (
+            not new
+            or len(refs) != count
+            or any(self.cached[k] != pages.get(k[1]) for k in new)
+        ):
+            return None
+        self.published[name] = [refs, len(new)]
+        self.entries.update(dict.fromkeys(new, name))
+        return refs
+
+    def published_entry(self, key, refs):
+        """The entry whose references begin with the ones a hit hands over."""
+        name = self.entries.get(key)
+        if name is None or self.published[name][0][: len(refs)] != tuple(refs):
+            return None
+        return name
 
     def prefix_refs(self, keys, ids):
         """The references a prefix hit hands over; generation 0 is never valid."""
