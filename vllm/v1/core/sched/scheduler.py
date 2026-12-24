@@ -97,13 +97,21 @@ class Scheduler(SchedulerInterface):
             from vllm.v1.kv_cache_interface import FullAttentionSpec, iter_layer_specs
 
             groups = kv_cache_config.kv_cache_groups
+            transfer = vllm_config.kv_transfer_config
+            # The tiered offload records who wrote each CPU slot and refuses
+            # another customer's slot at lookup; no other connector does.
+            guarded_transfer = transfer is None or (
+                transfer.kv_connector == "OffloadingConnector"
+                and transfer.kv_connector_extra_config.get("spec_name")
+                == "TieringOffloadingSpec"
+            )
             if (
                 vllm_config.use_v2_model_runner
                 or vllm_config.max_concurrent_batches != 1
                 or self.parallel_config.world_size != 1
                 or self.parallel_config.data_parallel_size != 1
                 or vllm_config.speculative_config
-                or vllm_config.kv_transfer_config
+                or not guarded_transfer
                 or vllm_config.ec_transfer_config
                 or vllm_config.lora_config
                 or not vllm_config.model_config.enforce_eager
@@ -879,11 +887,25 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
-                        ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, block_aligned_local
+                        try:
+                            ext_tokens, load_kv_async = (
+                                self.connector.get_num_new_matched_tokens(
+                                    request, block_aligned_local
+                                )
                             )
-                        )
+                        except private_kv.PrefixOwnerDenied as denial:
+                            # Refused before any page was touched: end only
+                            # this request.
+                            tenant_trace.emit(
+                                "private_admission_denied",
+                                request_id=request_id,
+                                reason=str(denial),
+                                refs=denial.refs,
+                            )
+                            request_queue.pop_request()
+                            step_skipped_waiting.prepend_request(request)
+                            self.private_kv_denied_reqs.add(request_id)
+                            continue
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because

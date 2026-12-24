@@ -32,7 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
-from vllm.v1 import kv_release
+from vllm.v1 import kv_release, private_kv
 from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     LookupResult,
@@ -122,6 +122,19 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self._kv_release_owner: dict[OffloadKey, str | None] | None = (
             {} if kv_release.ENABLED else None
         )
+        # CVMSERVE_PRIVATE_KV_GUARD: slot -> customer whose request wrote it,
+        # from its GPU pages or from the customer's own secondary tier.
+        self._slot_writer: dict[int, str | None] | None = (
+            {} if private_kv.ENABLED else None
+        )
+
+    def writer(self, key: OffloadKey) -> tuple[int, str | None] | None:
+        """The slot a key leads to and the customer that wrote it."""
+        assert self._slot_writer is not None
+        block = self._policy.get(key)
+        if block is None:
+            return None
+        return block.block_id, self._slot_writer.get(block.block_id)
 
     def _zero_slots(self, slots: Iterable[int]) -> None:
         flat = self._kv_memoryview.cast("B")
@@ -135,6 +148,8 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     def _free_block(self, block: BlockStatus) -> None:
         if self._kv_release_owner is not None:
             self._zero_slots([block.block_id])
+        if self._slot_writer is not None:
+            self._slot_writer.pop(block.block_id, None)
         super()._free_block(block)
 
     @override
@@ -148,6 +163,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             owner = kv_release.tenant_of(req_context.req_id)
             for key in output.keys_to_store:
                 self._kv_release_owner[key] = owner
+        if self._slot_writer is not None and output is not None:
+            owner = private_kv.tenant_of(req_context.req_id)
+            for key in output.keys_to_store:
+                self._slot_writer[self._policy.get(key).block_id] = owner
         return output
 
     @override
@@ -155,6 +174,8 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         if self._kv_release_owner is not None:
             self._zero_slots(range(self._num_allocated_blocks))
             self._kv_release_owner.clear()
+        if self._slot_writer is not None:
+            self._slot_writer.clear()
         super().reset_cache()
 
     def release_tenant(self, tenant: str) -> dict[str, int]:
@@ -446,6 +467,11 @@ class TieringOffloadingManager(OffloadingManager):
             primary_hit,
             lookup_duration,
         )
+        if private_kv.ENABLED and primary_hit in (
+            LookupResult.HIT,
+            LookupResult.HIT_PENDING,
+        ):
+            self._check_writer([key], req_context, admission=True)
         if primary_hit is LookupResult.HIT:
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
@@ -580,7 +606,36 @@ class TieringOffloadingManager(OffloadingManager):
         Returns:
             LoadStoreSpec for reading from primary tier.
         """
+        if private_kv.ENABLED:
+            self._check_writer(keys, req_context, admission=False)
         return self.primary_tier.prepare_load(keys, req_context)
+
+    def _check_writer(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        admission: bool,
+    ) -> None:
+        """Refuse a slot that another customer's request wrote.
+
+        At lookup nothing has been touched, so only this request ends. At
+        load the lookup already passed, so a mismatch means the engine's own
+        bookkeeping broke, and the engine stops.
+        """
+        tenant = private_kv.tenant_of(req_context.req_id)
+        found = [(key, self.primary_tier.writer(key)) for key in keys]
+        wrong = [
+            (slot, writer, None)
+            for _, entry in found
+            if entry is not None
+            for slot, writer in [entry]
+            if writer != tenant
+        ]
+        if not wrong:
+            return
+        if admission:
+            raise private_kv.PrefixOwnerDenied(req_context.req_id, wrong)
+        raise private_kv.Denied("offloaded page written for another customer")
 
     @override
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext):
